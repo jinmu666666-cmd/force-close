@@ -1,17 +1,20 @@
 """可拖动的 Windows 浮窗：关闭下方窗口、结束进程、管理常规自启动。"""
 import ctypes
+from ctypes import wintypes
 import json
 import os
 import shutil
 import sys
 import time
 import tkinter as tk
+from tkinter import font as tkfont
+from tkinter import messagebox
 import uuid
 import winreg
 from pathlib import Path
-from tkinter import messagebox
 
 import psutil
+import pywintypes
 import win32api
 import win32com.client
 import win32con
@@ -28,18 +31,54 @@ RUN_KEYS = [(winreg.HKEY_CURRENT_USER, "HKCU", RUN_KEY),
             (winreg.HKEY_LOCAL_MACHINE, "HKLM", r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run")]
 IGNORED_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
 GA_ROOT = 2
-GW_HWNDNEXT = 2
 WM_CLOSE = 0x0010
-CARD_WIDTH, CARD_HEIGHT = 264, 56
-HIT_SIZE, HIT_INSET = 48, 8
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_CLOAKED = 14
+LWA_ALPHA = 2
+BASE_SIZE = 64
+BASE_HIT_SIZE = 48
+BASE_CARD_WIDTH, BASE_CARD_HEIGHT = 264, 56
 
 
-def card_position(center_x, center_y, work):
+def enable_dpi_awareness():
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except (AttributeError, OSError):
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
+
+
+def get_dpi_scale(hwnd=0):
+    try:
+        if hwnd:
+            dpi = ctypes.windll.user32.GetDpiForWindow(hwnd)
+            if dpi:
+                return dpi / 96.0
+        dpi = ctypes.windll.user32.GetDpiForSystem()
+        if dpi:
+            return dpi / 96.0
+    except (AttributeError, OSError):
+        pass
+    return 1.0
+
+
+def card_position(center_x, center_y, work, card_w, card_h, scale=1.0):
     left, top, right, bottom = work
-    x = min(max(center_x - 32, left + 4), right - CARD_WIDTH - 4)
-    below, above = center_y + 38, center_y - 38 - CARD_HEIGHT
-    y = below if below + CARD_HEIGHT <= bottom - 4 else above
-    return x, min(max(y, top + 4), bottom - CARD_HEIGHT - 4)
+    pad = round(4 * scale)
+    offset_x = round(32 * scale)
+    offset_y = round(38 * scale)
+    x = min(max(center_x - offset_x, left + pad), right - card_w - pad)
+    below, above = center_y + offset_y, center_y - offset_y - card_h
+    y = below if below + card_h <= bottom - pad else above
+    return x, min(max(y, top + pad), bottom - card_h - pad)
 
 
 def is_admin():
@@ -61,36 +100,126 @@ def top_level(hwnd):
 def cloaked(hwnd):
     value = ctypes.c_int(0)
     try:
-        result = ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(value), ctypes.sizeof(value))
+        result = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            hwnd, DWMWA_CLOAKED, ctypes.byref(value), ctypes.sizeof(value))
         return result == 0 and value.value != 0
     except (AttributeError, OSError):
         return False
 
 
-def find_underlay(overlay_hwnd, x, y):
-    hwnd = win32gui.GetWindow(overlay_hwnd, GW_HWNDNEXT)
-    while hwnd:
-        if win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd) and not cloaked(hwnd):
-            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-            if left <= x < right and top <= y < bottom and win32gui.GetClassName(hwnd) not in IGNORED_CLASSES:
-                _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                if pid and pid != os.getpid():
-                    try:
-                        process = psutil.Process(pid)
-                        return {"hwnd": hwnd, "pid": pid, "created": process.create_time(),
-                                "name": process.name(), "path": process.exe(), "title": win32gui.GetWindowText(hwnd)}
-                    except psutil.AccessDenied:
-                        return {"hwnd": hwnd, "pid": pid, "created": None,
-                                "name": f"PID {pid}", "path": "", "title": win32gui.GetWindowText(hwnd)}
-                    except psutil.NoSuchProcess:
-                        pass
-        hwnd = win32gui.GetWindow(hwnd, GW_HWNDNEXT)
-    return None
+def window_rect(hwnd):
+    rect = wintypes.RECT()
+    try:
+        result = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect))
+        if result == 0:
+            return rect.left, rect.top, rect.right, rect.bottom
+    except (AttributeError, OSError):
+        pass
+    return win32gui.GetWindowRect(hwnd)
+
+
+def is_transparent_layered(hwnd, ex_style):
+    if not (ex_style & win32con.WS_EX_LAYERED):
+        return False
+    key = ctypes.c_ulong(0)
+    alpha = ctypes.c_ubyte(255)
+    flags = ctypes.c_ulong(0)
+    try:
+        ok = ctypes.windll.user32.GetLayeredWindowAttributes(
+            hwnd, ctypes.byref(key), ctypes.byref(alpha), ctypes.byref(flags))
+        return bool(ok and (flags.value & LWA_ALPHA) and alpha.value == 0)
+    except (AttributeError, OSError):
+        return False
+
+
+def resolve_uwp_child(hwnd, host_pid):
+    try:
+        if win32gui.GetClassName(hwnd) != "ApplicationFrameWindow":
+            return host_pid, ""
+    except pywintypes.error:
+        return host_pid, ""
+    found = []
+
+    def child_cb(child_hwnd, _):
+        try:
+            _, child_pid = win32process.GetWindowThreadProcessId(child_hwnd)
+            if child_pid and child_pid != host_pid:
+                found.append((child_pid, win32gui.GetWindowText(child_hwnd)))
+                return False
+        except pywintypes.error:
+            pass
+        return True
+
+    try:
+        win32gui.EnumChildWindows(hwnd, child_cb, None)
+    except pywintypes.error:
+        pass
+    return found[0] if found else (host_pid, "")
+
+
+def find_underlay(x, y):
+    hits = []
+    self_pid = os.getpid()
+
+    def enum_cb(hwnd, _):
+        try:
+            if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd) or cloaked(hwnd):
+                return True
+            ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            if (ex_style & win32con.WS_EX_TRANSPARENT) or is_transparent_layered(hwnd, ex_style):
+                return True
+            left, top, right, bottom = window_rect(hwnd)
+            if right <= left or bottom <= top or not (left <= x < right and top <= y < bottom):
+                return True
+            if win32gui.GetClassName(hwnd) in IGNORED_CLASSES:
+                return True
+            _, host_pid = win32process.GetWindowThreadProcessId(hwnd)
+            if not host_pid or host_pid == self_pid:
+                return True
+            pid, child_title = resolve_uwp_child(hwnd, host_pid)
+            if pid == self_pid:
+                return True
+            title = win32gui.GetWindowText(hwnd) or child_title
+            try:
+                process = psutil.Process(pid)
+            except psutil.NoSuchProcess:
+                return True
+            try:
+                name = process.name()
+            except psutil.Error:
+                name = f"PID {pid}"
+            try:
+                created = process.create_time()
+            except psutil.Error:
+                created = None
+            try:
+                path = process.exe()
+            except psutil.Error:
+                path = ""
+            hits.append({"hwnd": hwnd, "pid": pid, "created": created,
+                         "name": name, "path": path, "title": title})
+            return False
+        except (pywintypes.error, psutil.Error, OSError):
+            return True
+
+    try:
+        win32gui.EnumWindows(enum_cb, None)
+    except pywintypes.error:
+        pass
+    return hits[0] if hits else None
 
 
 def still_same(target):
     hwnd, pid = target["hwnd"], target["pid"]
-    if not win32gui.IsWindow(hwnd) or win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+    if not win32gui.IsWindow(hwnd):
+        return False
+    try:
+        _, host_pid = win32process.GetWindowThreadProcessId(hwnd)
+    except pywintypes.error:
+        return False
+    current_pid, _ = resolve_uwp_child(hwnd, host_pid)
+    if current_pid != pid:
         return False
     if target["created"] is not None:
         try:
@@ -135,7 +264,7 @@ def startup_entries(exe):
                 if matches_exe(target, exe):
                     entries.append({"kind": "file", "path": str(item),
                                     "label": f"启动文件夹 · {item.name}"})
-            except (OSError, AttributeError):
+            except Exception:
                 pass
     return entries
 
@@ -198,8 +327,6 @@ def restore_startup(record):
 
 class WindowCloser:
     KEY = "#010203"
-    PROBE_X = 32
-    PROBE_Y = 32
 
     def __init__(self, root):
         self.root = root
@@ -208,11 +335,19 @@ class WindowCloser:
         self.root.attributes("-topmost", True)
         self.root.configure(bg=self.KEY)
         self.root.attributes("-transparentcolor", self.KEY)
+        self.scale = get_dpi_scale()
+        self.size = round(BASE_SIZE * self.scale)
+        self.probe = self.size // 2
+        self.hit_size = round(BASE_HIT_SIZE * self.scale)
+        self.hit_inset = (self.size - self.hit_size) // 2
+        self.card_width = round(BASE_CARD_WIDTH * self.scale)
+        self.card_height = round(BASE_CARD_HEIGHT * self.scale)
         work = win32api.GetMonitorInfo(win32api.MonitorFromPoint(
             (0, 0), win32con.MONITOR_DEFAULTTOPRIMARY))["Work"]
-        start_x, start_y = (work[0] + work[2] - 64) // 2, (work[1] + work[3] - 64) // 2
-        self.root.geometry(f"64x64+{start_x}+{start_y}")
-        icon = Path(__file__).with_name("强制关闭-准星.ico")
+        start_x, start_y = (work[0] + work[2] - self.size) // 2, (work[1] + work[3] - self.size) // 2
+        self.root.geometry(f"{self.size}x{self.size}+{start_x}+{start_y}")
+        icon_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        icon = icon_dir / "强制关闭-准星.ico"
         if icon.exists():
             self.root.iconbitmap(str(icon))
         self.target = None
@@ -225,6 +360,8 @@ class WindowCloser:
         self.top_job = None
         self.refresh_job = None
         self.show_details = tk.BooleanVar(value=False)
+        self.font_title = tkfont.Font(family="Microsoft YaHei UI", size=9, weight="bold")
+        self.font_sub = tkfont.Font(family="Microsoft YaHei UI", size=8)
         self.canvas = tk.Canvas(root, bg=self.KEY, highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<ButtonPress-1>", self.press)
@@ -236,7 +373,7 @@ class WindowCloser:
         self.card = tk.Toplevel(root)
         self.card.overrideredirect(True)
         self.card.attributes("-topmost", True)
-        self.card_canvas = tk.Canvas(self.card, width=CARD_WIDTH, height=CARD_HEIGHT,
+        self.card_canvas = tk.Canvas(self.card, width=self.card_width, height=self.card_height,
                                      bg="#17243c", highlightthickness=0, bd=0)
         self.card_canvas.pack()
         self.card_canvas.bind("<Button-3>", self.menu)
@@ -247,7 +384,8 @@ class WindowCloser:
         self.hitbox.configure(bg=self.KEY)
         self.hitbox.attributes("-alpha", 0.01)
         self.hitbox.attributes("-topmost", True)
-        self.hitbox.geometry(f"{HIT_SIZE}x{HIT_SIZE}+{start_x + HIT_INSET}+{start_y + HIT_INSET}")
+        self.hitbox.geometry(
+            f"{self.hit_size}x{self.hit_size}+{start_x + self.hit_inset}+{start_y + self.hit_inset}")
         for event_name, handler in (("<ButtonPress-1>", self.press), ("<B1-Motion>", self.move),
                                     ("<ButtonRelease-1>", self.release), ("<Double-Button-1>", self.double_click),
                                     ("<Button-3>", self.menu), ("<Enter>", self.enter), ("<Leave>", self.leave)):
@@ -271,15 +409,17 @@ class WindowCloser:
         self.raise_top()
 
     def position_hitbox(self):
-        self.hitbox.geometry(f"{HIT_SIZE}x{HIT_SIZE}+{self.root.winfo_x() + HIT_INSET}+{self.root.winfo_y() + HIT_INSET}")
+        self.hitbox.geometry(
+            f"{self.hit_size}x{self.hit_size}+{self.root.winfo_x() + self.hit_inset}+{self.root.winfo_y() + self.hit_inset}")
 
     def position_card(self, x=None, y=None):
         x = self.root.winfo_x() if x is None else x
         y = self.root.winfo_y() if y is None else y
-        work = win32api.GetMonitorInfo(win32api.MonitorFromPoint((x + 32, y + 32),
+        work = win32api.GetMonitorInfo(win32api.MonitorFromPoint((x + self.probe, y + self.probe),
                                       win32con.MONITOR_DEFAULTTONEAREST))["Work"]
-        card_x, card_y = card_position(x + 32, y + 32, work)
-        win32gui.SetWindowPos(self.card_hwnd, 0, card_x, card_y, CARD_WIDTH, CARD_HEIGHT,
+        card_x, card_y = card_position(
+            x + self.probe, y + self.probe, work, self.card_width, self.card_height, self.scale)
+        win32gui.SetWindowPos(self.card_hwnd, 0, card_x, card_y, self.card_width, self.card_height,
                               win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
 
     def raise_top(self):
@@ -292,7 +432,7 @@ class WindowCloser:
                 if self.show_details.get():
                     win32gui.SetWindowPos(self.card_hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0,
                                           win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
-            except OSError:
+            except (OSError, pywintypes.error):
                 pass
 
     def keep_on_top(self):
@@ -307,42 +447,61 @@ class WindowCloser:
         self.hover = False
         self.draw()
 
+    def fit_text(self, text, font):
+        max_w = self.card_width - round(22 * self.scale)
+        if font.measure(text) <= max_w:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(text[:mid] + "…") <= max_w:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + "…"
+
     def draw(self):
         c = self.canvas
         c.delete("all")
         accent = ("#ef4444" if time.time() < self.flash_until else
                   "#22c55e" if self.drag_start and self.drag_start[4] else
                   "#facc15" if self.hover else "#3b82f6")
-        x, y = self.PROBE_X, self.PROBE_Y
-        c.create_line(x - 14, y, x - 5, y, fill=accent, width=2)
-        c.create_line(x + 5, y, x + 14, y, fill=accent, width=2)
-        c.create_line(x, y - 14, x, y - 5, fill=accent, width=2)
-        c.create_line(x, y + 5, x, y + 14, fill=accent, width=2)
-        c.create_oval(x - 2, y - 2, x + 2, y + 2, fill=accent, outline=accent)
+        x, y = self.probe, self.probe
+        outer = round(14 * self.scale)
+        inner = round(5 * self.scale)
+        dot = max(2, round(2 * self.scale))
+        stroke = max(2, round(2 * self.scale))
+        c.create_line(x - outer, y, x - inner, y, fill=accent, width=stroke)
+        c.create_line(x + inner, y, x + outer, y, fill=accent, width=stroke)
+        c.create_line(x, y - outer, x, y - inner, fill=accent, width=stroke)
+        c.create_line(x, y + inner, x, y + outer, fill=accent, width=stroke)
+        c.create_oval(x - dot, y - dot, x + dot, y + dot, fill=accent, outline=accent)
         if self.show_details.get():
             c = self.card_canvas
             c.delete("all")
-            c.create_rectangle(1, 1, CARD_WIDTH - 1, CARD_HEIGHT - 1,
+            c.create_rectangle(1, 1, self.card_width - 1, self.card_height - 1,
                                fill="#17243c", outline="#354766", width=1)
             if time.time() < self.notice_until:
-                line1, line2 = self.notice[:35], "拖动定位 · 双击关闭 · 右键更多"
+                line1, line2 = self.notice, "拖动定位 · 双击关闭 · 右键更多"
             elif self.target:
                 line1 = f'{self.target["name"]}  ·  PID {self.target["pid"]}'
-                line2 = (self.target["title"] or "无标题窗口")[:34]
+                line2 = self.target["title"] or "无标题窗口"
             else:
                 line1, line2 = "下方没有可操作窗口", "把准心对准需要处理的窗口"
-            c.create_text(11, 17, text=line1, fill="#e8ecff", anchor="w",
-                          font=("Microsoft YaHei UI", 9, "bold"))
-            c.create_text(11, 40, text=line2, fill="#aab2ca", anchor="w",
-                          font=("Microsoft YaHei UI", 8))
+            pad_x = round(11 * self.scale)
+            c.create_text(pad_x, round(17 * self.scale), text=self.fit_text(line1, self.font_title),
+                          fill="#e8ecff", anchor="w", font=self.font_title)
+            c.create_text(pad_x, round(40 * self.scale), text=self.fit_text(line2, self.font_sub),
+                          fill="#aab2ca", anchor="w", font=self.font_sub)
 
     def target_below(self):
-        x = self.root.winfo_rootx() + self.PROBE_X
-        y = self.root.winfo_rooty() + self.PROBE_Y
         try:
-            return find_underlay(self.hwnd, x, y)
-        except Exception:
-            return None
+            left, top, right, bottom = win32gui.GetWindowRect(self.hwnd)
+            x, y = (left + right) // 2, (top + bottom) // 2
+        except pywintypes.error:
+            x = self.root.winfo_rootx() + self.probe
+            y = self.root.winfo_rooty() + self.probe
+        return find_underlay(x, y)
 
     def refresh(self):
         self.target = self.target_below()
@@ -366,7 +525,7 @@ class WindowCloser:
             next_x, next_y = left + event.x_root - x, top + event.y_root - y
             flags = win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
             win32gui.SetWindowPos(self.hwnd, 0, next_x, next_y, 0, 0, flags)
-            win32gui.SetWindowPos(self.hitbox_hwnd, 0, next_x + HIT_INSET, next_y + HIT_INSET, 0, 0, flags)
+            win32gui.SetWindowPos(self.hitbox_hwnd, 0, next_x + self.hit_inset, next_y + self.hit_inset, 0, 0, flags)
             if self.show_details.get():
                 self.position_card(next_x, next_y)
             self.draw()
@@ -390,7 +549,7 @@ class WindowCloser:
         try:
             win32gui.PostMessage(target["hwnd"], WM_CLOSE, 0, 0)
             self.tell(f'已请求关闭 {target["name"]}')
-        except OSError:
+        except (OSError, pywintypes.error):
             self.tell("关闭请求未送达，可尝试管理员权限")
 
     def kill_process(self, target):
@@ -455,12 +614,21 @@ class WindowCloser:
     def style_menus(self):
         if not self.menu_open:
             return
+
         def style(hwnd, _):
-            if win32gui.GetClassName(hwnd) == "#32768" and win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid():
-                current = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
-                win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, current | win32con.WS_EX_LAYERED)
-                ctypes.windll.user32.SetLayeredWindowAttributes(hwnd, 0, 224, 2)
-        win32gui.EnumWindows(style, None)
+            try:
+                if win32gui.GetClassName(hwnd) == "#32768" and win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid():
+                    current = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+                    if not (current & win32con.WS_EX_LAYERED):
+                        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, current | win32con.WS_EX_LAYERED)
+                        ctypes.windll.user32.SetLayeredWindowAttributes(hwnd, 0, 224, LWA_ALPHA)
+            except pywintypes.error:
+                pass
+
+        try:
+            win32gui.EnumWindows(style, None)
+        except pywintypes.error:
+            pass
         self.root.after(80, self.style_menus)
 
     def menu(self, event):
@@ -526,6 +694,7 @@ class WindowCloser:
 
 if __name__ == "__main__":
     if not elevated_launch():
+        enable_dpi_awareness()
         window = tk.Tk()
         WindowCloser(window)
         window.mainloop()
